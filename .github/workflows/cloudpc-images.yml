@@ -26,7 +26,7 @@ jobs:
     name: 准备 Release
     runs-on: ubuntu-latest
     outputs:
-      release_id: ${{ jobs.ensure-release.steps.rel.outputs.release_id }}
+      release_id: ${{ steps.rel.outputs.release_id }}
     steps:
       - name: 确保 cloudpc-v1 Release 存在
         id: rel
