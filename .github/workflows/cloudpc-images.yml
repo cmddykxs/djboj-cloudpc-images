@@ -179,21 +179,88 @@ jobs:
             echo "删除旧资产 id=$AID"
             curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$AID"
           done < /__w/_cloudpc/old-asset-ids.txt
-          curl --version | head -1 || echo "curl 不可用"
-          for F in rootfs-${{ matrix.id }}.tar.gz meta-${{ matrix.id }}.json; do
-            echo "上传 $F ..."
+      - name: 上传 pkg artifact（rootfs + meta 一起，公开仓库免费存储）
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.id }}
+          path: |
+            /__w/_cloudpc/rootfs-${{ matrix.id }}.tar.gz
+            /__w/_cloudpc/meta-${{ matrix.id }}.json
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  # 容器内 curl 的 CA 信任链不可用（curl: 77），rootfs 的 Release 上传统一由
+  # 宿主机完成：按系统并行，每个作业只取自己的 artifact（磁盘峰值 = 单个 tar）。
+  release-upload:
+    name: upload ${{ matrix.id }}
+    needs: [ensure-release, build]
+    if: ${{ always() && !cancelled() }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: debian12-xfce }
+          - { id: ubuntu2404-xfce }
+          - { id: debian12-lxde }
+          - { id: kali-openbox }
+          - { id: arch-openbox }
+          - { id: alpine3-xfce }
+          - { id: fedora41-xfce }
+    steps:
+      - name: 下载本系统 pkg artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ matrix.id }}
+          path: /tmp/pkg
+      - name: 校验并上传到 Release（宿主机 curl）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.ensure-release.outputs.release_id }}
+          SID: ${{ matrix.id }}
+        run: |
+          set -e
+          F=/tmp/pkg/rootfs-$SID.tar.gz
+          M=/tmp/pkg/meta-$SID.json
+          [ -f "$F" ] || { echo "rootfs artifact 缺失（构建失败？）"; exit 1; }
+          [ -f "$M" ] || { echo "meta artifact 缺失"; exit 1; }
+          SHA=$(sha256sum "$F" | cut -d' ' -f1)
+          python3 - "$M" "$SHA" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          if m.get("sha256") != sys.argv[2]:
+              raise SystemExit("SHA256 不匹配：artifact 内 meta 与实际文件不一致")
+          print("meta 校验通过:", m["id"], m["bytes"], "bytes")
+          PY
+          # 删除同名旧资产
+          OLD_IDS=$(curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" | python3 -c "
+          import json, sys
+          for a in json.load(sys.stdin):
+              if a['name'] in ('rootfs-$SID.tar.gz', 'meta-$SID.json'):
+                  print(a['id'])")
+          for AID in $OLD_IDS; do
+            echo "删除旧资产 id=$AID"
+            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          done
+          for F2 in "$F" "$M"; do
+            NAME=$(basename "$F2")
+            echo "上传 $NAME ..."
             CODE=000
-            for i in 1 2 3; do
-              CODE=$(curl -sS -o /__w/_cloudpc/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
+            for i in 1 2 3 4; do
+              CODE=$(curl -sS -o /tmp/pkg/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
-                --data-binary @"$F" \
-                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F" 2>/__w/_cloudpc/up-err.txt) || true
-              echo "  尝试 $i HTTP=$CODE err=$(head -c 220 /__w/_cloudpc/up-err.txt 2>/dev/null) res=$(head -c 160 /__w/_cloudpc/up-res.json 2>/dev/null)"
-              if [ "$CODE" = "201" ]; then break; fi
+                --data-binary @"$F2" \
+                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$NAME" 2>/tmp/pkg/up-err.txt) || true
+              echo "  尝试 $i HTTP=$CODE $(head -c 200 /tmp/pkg/up-err.txt 2>/dev/null) $(head -c 160 /tmp/pkg/up-res.json 2>/dev/null)"
+              [ "$CODE" = "201" ] && break
               sleep 10
             done
-            [ "$CODE" = "201" ] || { echo "  上传最终失败 $F"; exit 1; }
+            [ "$CODE" = "201" ] || { echo "  上传最终失败 $NAME"; exit 1; }
           done
+          echo "$SID 上传完成"
 
   release-manifest:
     name: 组装 manifest
