@@ -25,6 +25,8 @@ jobs:
   ensure-release:
     name: 准备 Release
     runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ jobs.ensure-release.steps.rel.outputs.release_id }}
     steps:
       - name: 确保 cloudpc-v1 Release 存在
         id: rel
@@ -92,7 +94,7 @@ jobs:
             optional: false
             install: |
               pacman -Sy --noconfirm --needed \
-                curl openbox xterm dbus-x11 xorg-xrdb xclip xdotool \
+                curl dbus openbox xterm xorg-xrdb xclip xdotool \
                 noto-fonts-cjk ttf-dejavu firefox && \
                 pacman -Scc --noconfirm || true
           - id: alpine3-xfce
