@@ -58,7 +58,7 @@ jobs:
             optional: false
             install: |
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
+                curl xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
                 fonts-noto-cjk fonts-dejavu chromium && \
                 rm -rf /var/lib/apt/lists/*
           - id: ubuntu2404-xfce
@@ -66,7 +66,7 @@ jobs:
             optional: false
             install: |
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
+                curl xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
                 fonts-noto-cjk fonts-dejavu falkon && \
                 rm -rf /var/lib/apt/lists/*
           - id: debian12-lxde
@@ -74,7 +74,7 @@ jobs:
             optional: false
             install: |
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                lxde-core lxterminal dbus-x11 x11-xserver-utils xclip xdotool \
+                curl lxde-core lxterminal dbus-x11 x11-xserver-utils xclip xdotool \
                 fonts-noto-cjk fonts-dejavu firefox-esr && \
                 rm -rf /var/lib/apt/lists/*
           - id: kali-openbox
@@ -82,7 +82,7 @@ jobs:
             optional: false
             install: |
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                openbox xterm dbus-x11 x11-xserver-utils xclip xdotool \
+                curl openbox xterm dbus-x11 x11-xserver-utils xclip xdotool \
                 fonts-noto-cjk fonts-dejavu firefox-esr nmap whois dnsutils && \
                 rm -rf /var/lib/apt/lists/*
           - id: arch-openbox
@@ -90,7 +90,7 @@ jobs:
             optional: false
             install: |
               pacman -Sy --noconfirm --needed \
-                openbox xterm dbus-x11 xorg-xrdb xclip xdotool \
+                curl openbox xterm dbus-x11 xorg-xrdb xclip xdotool \
                 noto-fonts-cjk ttf-dejavu firefox && \
                 pacman -Scc --noconfirm || true
           - id: alpine3-xfce
@@ -98,14 +98,14 @@ jobs:
             optional: false
             install: |
               apk add --no-cache \
-                xfce4 xfce4-terminal dbus xorg-server xclip xdotool xterm \
+                curl xfce4 xfce4-terminal dbus xorg-server xclip xdotool xterm \
                 font-noto-cjk font-dejavu chromium bash shadow
           - id: fedora41-xfce
             image: fedora:41
             optional: true
             install: |
               dnf install -y --setopt=install_weak_deps=False \
-                @xfce-desktop-environment xclip xdotool xterm \
+                curl @xfce-desktop-environment xclip xdotool xterm \
                 google-noto-sans-cjk-ttc-fonts firefox && \
                 dnf clean all
     container:
@@ -163,24 +163,24 @@ jobs:
           set -e
           cd /__w/_cloudpc
           RELEASE_TAG=cloudpc-v1
-          # release id 查询带重试（API 偶发空响应会让 json 解析崩溃，v2 实测）
+          # release id 查询带重试（纯 POSIX 工具，容器内无 python3）
           RELEASE_ID=""
           for i in 1 2 3 4 5; do
-            RESP=$(curl -s --retry 2 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG")
-            RELEASE_ID=$(printf '%s' "$RESP" | python3 -c "import json,sys; d=sys.stdin.read(); print(json.loads(d).get('id','') if d.strip().startswith('{') else '')" 2>/dev/null || echo "")
+            RELEASE_ID=$(curl -s --retry 2 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG" \
+              | grep -oE '"id": *[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
             if [ -n "$RELEASE_ID" ]; then echo "release id=$RELEASE_ID"; break; fi
             echo "release 查询重试 $i ..."
             sleep 8
           done
           [ -n "$RELEASE_ID" ] || { echo "release 查询最终失败"; exit 1; }
-          ASSETS=$(curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
-          printf '%s' "$ASSETS" | python3 -c "import json,sys; d=sys.stdin.read(); [print(a['id'], a['name']) for a in (json.loads(d) if d.strip().startswith('[') else []) if a['name'] in ('rootfs-${{ matrix.id }}.tar.gz','meta-${{ matrix.id }}.json')]" 2>/dev/null > /tmp/old-assets.txt || true
-          while read -r A; do
-            [ -z "$A" ] && continue
-            AID=${A%% *}; ANAME=${A#* }
-            echo "删除旧资产 $ANAME"
+          curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" \
+            | grep -oE '"id": *[0-9]+,[^{]*"name": *"(rootfs-${{ matrix.id }}.tar.gz|meta-${{ matrix.id }}.json)"' \
+            | grep -oE '^[^"]*"id": *[0-9]+' | grep -oE '[0-9]+$' > /tmp/old-asset-ids.txt || true
+          while read -r AID; do
+            [ -z "$AID" ] && continue
+            echo "删除旧资产 id=$AID"
             curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$AID"
-          done < /tmp/old-assets.txt
+          done < /tmp/old-asset-ids.txt
           for F in rootfs-${{ matrix.id }}.tar.gz meta-${{ matrix.id }}.json; do
             echo "上传 $F ..."
             for i in 1 2 3; do
