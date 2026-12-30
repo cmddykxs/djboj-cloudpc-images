@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 确保 cloudpc-v1 Release 存在
+        id: rel
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -43,6 +44,7 @@ jobs:
           else
             echo "release exists id=$RELEASE_ID"
           fi
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.id }}
@@ -163,19 +165,13 @@ jobs:
           set -e
           cd /__w/_cloudpc
           RELEASE_TAG=cloudpc-v1
-          # release id 查询带重试（纯 POSIX 工具，容器内无 python3）
-          RELEASE_ID=""
-          for i in 1 2 3 4 5; do
-            RELEASE_ID=$(curl -s --retry 2 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG" \
-              | grep -oE '"id": *[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
-            if [ -n "$RELEASE_ID" ]; then echo "release id=$RELEASE_ID"; break; fi
-            echo "release 查询重试 $i ..."
-            sleep 8
-          done
-          [ -n "$RELEASE_ID" ] || { echo "release 查询最终失败"; exit 1; }
-          curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" \
+          # release id 由 ensure-release 作业直接传入（容器内 API 查询不可靠）
+          RELEASE_ID="${{ needs.ensure-release.outputs.release_id }}"
+          echo "release id=$RELEASE_ID"
+          [ -n "$RELEASE_ID" ] || { echo "未拿到 release id"; exit 1; }
+          curl -s --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" \
             | grep -oE '"id": *[0-9]+,[^{]*"name": *"(rootfs-${{ matrix.id }}.tar.gz|meta-${{ matrix.id }}.json)"' \
-            | grep -oE '^[^"]*"id": *[0-9]+' | grep -oE '[0-9]+$' > /tmp/old-asset-ids.txt || true
+            | grep -oE '"id": *[0-9]+' | grep -oE '[0-9]+' > /tmp/old-asset-ids.txt || true
           while read -r AID; do
             [ -z "$AID" ] && continue
             echo "删除旧资产 id=$AID"
@@ -184,11 +180,11 @@ jobs:
           for F in rootfs-${{ matrix.id }}.tar.gz meta-${{ matrix.id }}.json; do
             echo "上传 $F ..."
             for i in 1 2 3; do
-              CODE=$(curl -s -o /tmp/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
+              CODE=$(curl -sS -o /tmp/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
                 --data-binary @"$F" \
-                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F")
-              if [ "$CODE" = "201" ]; then echo "  OK"; break; else echo "  尝试 $i 失败 HTTP $CODE"; sleep 10; fi
+                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F" 2>/tmp/up-err.txt)
+              if [ "$CODE" = "201" ]; then echo "  OK"; break; else echo "  尝试 $i 失败 HTTP $CODE"; head -c 300 /tmp/up-res.json 2>/dev/null; head -c 300 /tmp/up-err.txt 2>/dev/null; echo; sleep 10; fi
             done
             [ "$CODE" = "201" ] || { echo "  上传最终失败 $F"; exit 1; }
           done
