@@ -1,0 +1,247 @@
+# DJBOJ 云电脑 · 多系统 Linux rootfs 构建流水线（v2）
+#
+# v1 教训：产物 2.3~3.9GB/个（合计 ~18GB），release 汇总作业把全部 artifact
+# 下载到 runner 磁盘 → ENOSPC；且 >2GB 无法直接作为 GitHub Release 资产。
+# v2 改为：
+#   1) rootfs 打包时裁剪 doc/man/info/缓存（控制在 2GB 内）；
+#   2) 每个构建作业算好 SHA256 + 尺寸（meta.json），构建完直接把
+#      rootfs tar.gz + meta 上传到 Release cloudpc-v1（并行，不落盘两份）；
+#   3) 汇总作业只下载 7 个 1KB 的 meta artifact 组装 manifest.json 上传。
+
+name: cloudpc-images
+
+on:
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "逗号分隔的系统 id（留空 = 全部）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  ensure-release:
+    name: 准备 Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: 确保 cloudpc-v1 Release 存在
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          RELEASE_TAG=cloudpc-v1
+          RELEASE_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('id',''))")
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+              -d "{\"tag_name\":\"$RELEASE_TAG\",\"name\":\"CloudPC systems\",\"body\":\"GitHub Actions 构建的多系统 Linux rootfs\",\"draft\":false,\"prerelease\":false}" \
+              "https://api.github.com/repos/$REPO/releases" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+            echo "release created id=$RELEASE_ID"
+          else
+            echo "release exists id=$RELEASE_ID"
+          fi
+
+  build:
+    name: build ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    needs: ensure-release
+    continue-on-error: ${{ matrix.optional || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: debian12-xfce
+            image: debian:12
+            optional: false
+            install: |
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
+                fonts-noto-cjk fonts-dejavu chromium && \
+                rm -rf /var/lib/apt/lists/*
+          - id: ubuntu2404-xfce
+            image: ubuntu:24.04
+            optional: false
+            install: |
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                xfce4 xfce4-terminal dbus-x11 x11-xserver-utils xclip xdotool xterm \
+                fonts-noto-cjk fonts-dejavu falkon && \
+                rm -rf /var/lib/apt/lists/*
+          - id: debian12-lxde
+            image: debian:12
+            optional: false
+            install: |
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                lxde-core lxterminal dbus-x11 x11-xserver-utils xclip xdotool \
+                fonts-noto-cjk fonts-dejavu firefox-esr && \
+                rm -rf /var/lib/apt/lists/*
+          - id: kali-openbox
+            image: kalilinux/kali-rolling
+            optional: false
+            install: |
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                openbox xterm dbus-x11 x11-xserver-utils xclip xdotool \
+                fonts-noto-cjk fonts-dejavu firefox-esr nmap whois dnsutils && \
+                rm -rf /var/lib/apt/lists/*
+          - id: arch-openbox
+            image: archlinux:base
+            optional: false
+            install: |
+              pacman -Sy --noconfirm --needed \
+                openbox xterm dbus-x11 xorg-xrdb xclip xdotool \
+                noto-fonts-cjk ttf-dejavu firefox && \
+                pacman -Scc --noconfirm || true
+          - id: alpine3-xfce
+            image: alpine:3.21
+            optional: false
+            install: |
+              apk add --no-cache \
+                xfce4 xfce4-terminal dbus xorg-server xclip xdotool xterm \
+                font-noto-cjk font-dejavu chromium bash shadow
+          - id: fedora41-xfce
+            image: fedora:41
+            optional: true
+            install: |
+              dnf install -y --setopt=install_weak_deps=False \
+                @xfce-desktop-environment xclip xdotool xterm \
+                google-noto-sans-cjk-ttc-fonts firefox && \
+                dnf clean all
+    container:
+      image: ${{ matrix.image }}
+      options: --user root
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 安装桌面环境与应用
+        run: |
+          set -e
+          ${{ matrix.install }}
+      - name: 必要运行时目录
+        run: |
+          mkdir -p /root/Uploads /root/Desktop /tmp/.X11-unix
+          chmod 1777 /tmp
+      - name: 打包 rootfs（裁剪 doc/man/缓存，控制在 2GB 内）
+        run: |
+          set -e
+          mkdir -p /__w/_cloudpc
+          tar --numeric-owner -czf /__w/_cloudpc/rootfs-${{ matrix.id }}.tar.gz \
+            --exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' \
+            --exclude='./__w/*' --exclude='./tmp/*' --exclude='./run/*' \
+            --exclude='./var/cache/*' --exclude='./var/log/*' --exclude='./var/tmp/*' \
+            --exclude='./var/lib/apt/lists/*' --exclude='./var/lib/dpkg/*' \
+            --exclude='./var/cache/dnf/*' --exclude='./var/cache/pacman/pkg/*' \
+            --exclude='./var/lib/rpm/*' \
+            --exclude='./usr/share/doc/*' --exclude='./usr/share/man/*' \
+            --exclude='./usr/share/info/*' --exclude='./usr/share/gtk-doc/*' \
+            --exclude='./usr/share/lintian/*' --exclude='./usr/share/bug/*' \
+            --exclude='./usr/share/examples/*' \
+            --exclude='./etc/hosts' --exclude='./etc/hostname' --exclude='./etc/resolv.conf' \
+            -C / . && ls -lh /__w/_cloudpc/
+      - name: 计算 SHA256 并生成 meta
+        run: |
+          set -e
+          cd /__w/_cloudpc
+          SHA=$(sha256sum rootfs-${{ matrix.id }}.tar.gz | cut -d' ' -f1)
+          BYTES=$(stat -c %s rootfs-${{ matrix.id }}.tar.gz)
+          cat > meta-${{ matrix.id }}.json <<EOF
+          {"id":"${{ matrix.id }}","name":"${{ matrix.name }}","description":"${{ matrix.description }}","file":"rootfs-${{ matrix.id }}.tar.gz","sha256":"$SHA","bytes":$BYTES}
+          EOF
+          cat meta-${{ matrix.id }}.json
+      - name: 上传 meta（小文件，供汇总作业组装 manifest）
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-${{ matrix.id }}
+          path: /__w/_cloudpc/meta-${{ matrix.id }}.json
+          retention-days: 3
+      - name: 直接上传到 Release（并行，绕过 runner 磁盘限制）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          cd /__w/_cloudpc
+          RELEASE_TAG=cloudpc-v1
+          # release id 查询带重试（API 偶发空响应会让 json 解析崩溃，v2 实测）
+          RELEASE_ID=""
+          for i in 1 2 3 4 5; do
+            RESP=$(curl -s --retry 2 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(printf '%s' "$RESP" | python3 -c "import json,sys; d=sys.stdin.read(); print(json.loads(d).get('id','') if d.strip().startswith('{') else '')" 2>/dev/null || echo "")
+            if [ -n "$RELEASE_ID" ]; then echo "release id=$RELEASE_ID"; break; fi
+            echo "release 查询重试 $i ..."
+            sleep 8
+          done
+          [ -n "$RELEASE_ID" ] || { echo "release 查询最终失败"; exit 1; }
+          ASSETS=$(curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
+          printf '%s' "$ASSETS" | python3 -c "import json,sys; d=sys.stdin.read(); [print(a['id'], a['name']) for a in (json.loads(d) if d.strip().startswith('[') else []) if a['name'] in ('rootfs-${{ matrix.id }}.tar.gz','meta-${{ matrix.id }}.json')]" 2>/dev/null > /tmp/old-assets.txt || true
+          while read -r A; do
+            [ -z "$A" ] && continue
+            AID=${A%% *}; ANAME=${A#* }
+            echo "删除旧资产 $ANAME"
+            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$AID"
+          done < /tmp/old-assets.txt
+          for F in rootfs-${{ matrix.id }}.tar.gz meta-${{ matrix.id }}.json; do
+            echo "上传 $F ..."
+            for i in 1 2 3; do
+              CODE=$(curl -s -o /tmp/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
+                --data-binary @"$F" \
+                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F")
+              if [ "$CODE" = "201" ]; then echo "  OK"; break; else echo "  尝试 $i 失败 HTTP $CODE"; sleep 10; fi
+            done
+            [ "$CODE" = "201" ] || { echo "  上传最终失败 $F"; exit 1; }
+          done
+
+  release-manifest:
+    name: 组装 manifest
+    needs: build
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部 meta
+        id: dl
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/cloudpc-meta
+          pattern: meta-*
+          merge-multiple: true
+      - name: 生成并上传 manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          ls -la /tmp/cloudpc-meta/
+          N=$(ls /tmp/cloudpc-meta/meta-*.json 2>/dev/null | wc -l)
+          if [ "$N" = "0" ]; then
+            echo "没有任何 meta —— 不覆盖已有 manifest（防止空清单顶掉好数据）"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, glob, datetime
+          systems = []
+          for f in sorted(glob.glob("/tmp/cloudpc-meta/meta-*.json")):
+              with open(f) as fh:
+                  systems.append(json.load(fh))
+          systems.sort(key=lambda s: s["id"])
+          with open("/tmp/manifest.json", "w") as fh:
+              json.dump({
+                  "version": 1,
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+                  "systems": systems,
+              }, fh, ensure_ascii=False, indent=2)
+          print(json.dumps(systems, ensure_ascii=False, indent=2))
+          PY
+          RELEASE_TAG=cloudpc-v1
+          RELEASE_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+          for A in $(curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" | python3 -c "import json,sys; [print(a['id']) for a in json.load(sys.stdin) if a['name']=='manifest.json']"); do
+            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$A"
+          done
+          curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
+            --data-binary @/tmp/manifest.json \
+            "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=manifest.json" | head -c 200
+          echo
+          echo "manifest 已发布（系统数：$(ls /tmp/cloudpc-meta/ | wc -l)）"
