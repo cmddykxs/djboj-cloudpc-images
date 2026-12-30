@@ -179,14 +179,18 @@ jobs:
             echo "删除旧资产 id=$AID"
             curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases/assets/$AID"
           done < /__w/_cloudpc/old-asset-ids.txt
+          curl --version | head -1 || echo "curl 不可用"
           for F in rootfs-${{ matrix.id }}.tar.gz meta-${{ matrix.id }}.json; do
             echo "上传 $F ..."
+            CODE=000
             for i in 1 2 3; do
               CODE=$(curl -sS -o /__w/_cloudpc/up-res.json -w "%{http_code}" --max-time 1800 -X POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
                 --data-binary @"$F" \
-                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F" 2>/__w/_cloudpc/up-err.txt)
-              if [ "$CODE" = "201" ]; then echo "  OK"; break; else echo "  尝试 $i 失败 HTTP $CODE"; head -c 300 /__w/_cloudpc/up-res.json 2>/dev/null; head -c 300 /__w/_cloudpc/up-err.txt 2>/dev/null; echo; sleep 10; fi
+                "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$F" 2>/__w/_cloudpc/up-err.txt) || true
+              echo "  尝试 $i HTTP=$CODE err=$(head -c 220 /__w/_cloudpc/up-err.txt 2>/dev/null) res=$(head -c 160 /__w/_cloudpc/up-res.json 2>/dev/null)"
+              if [ "$CODE" = "201" ]; then break; fi
+              sleep 10
             done
             [ "$CODE" = "201" ] || { echo "  上传最终失败 $F"; exit 1; }
           done
